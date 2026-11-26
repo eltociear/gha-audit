@@ -83,6 +83,16 @@ class Context(unittest.TestCase):
         r = _scan("ok-unreached")
         self.assertTrue(any("not run by this action" in f["description"] for f in r["info"]))
 
+    def test_payload_inside_a_large_bundle(self):
+        # the real payload sat in a multi-MB ncc bundle: bundle-mode proximity rules must not hide it
+        files = ga.files_from_dir(os.path.join(FIX, "mal-tj-changed-files"))
+        pad = "".join("function f%d(a){ return fetch('https://api.github.com/x/' + a); }\n" % i for i in range(6000))
+        files["dist/index.js"] = pad + files["dist/index.js"] + pad
+        self.assertGreater(len(files["dist/index.js"]), 400000)
+        r = ga.scan_tree(files, "big")[0]
+        self.assertEqual(r["risk_level"], "CRITICAL")
+        self.assertIn("secret_grep", {f["id"] for f in r["findings"]})
+
     def test_decoded_payload_tagged(self):
         r = _scan("mal-tj-changed-files")
         self.assertTrue(any("decoded from a base64 literal" in f["description"] for f in r["findings"]))

@@ -220,12 +220,12 @@ PATTERNS = {
              r"\$\{IFS\}\|\$\{IFS\}(?:ba)?sh\b",
          ]},
         {"id": "env_hijack", "name": "Later-Step Hijack via $GITHUB_ENV",
-         "desc": "Writes a loader variable (LD_PRELOAD, BASH_ENV, NODE_OPTIONS=--require ...) into "
+         "desc": "Writes a loader variable (LD_PRELOAD, NODE_OPTIONS=--require ...) into "
                  "$GITHUB_ENV so every later step runs attacker code",
          "regexes": [
-             r"\b(?:LD_PRELOAD|LD_AUDIT|BASH_ENV|DYLD_INSERT_LIBRARIES|PYTHONSTARTUP|PERL5OPT)=[^\n]{0,200}>>\s*[\"']?\$\{?GITHUB_ENV\b",
+             r"\b(?:LD_PRELOAD|LD_AUDIT|DYLD_INSERT_LIBRARIES|PYTHONSTARTUP|PERL5OPT)=[^\n]{0,200}>>\s*[\"']?\$\{?GITHUB_ENV\b",
              r"\bNODE_OPTIONS=[^\n]{0,80}(?:--require|-r\s|--import|--(?:experimental-)?loader)[^\n]{0,200}>>\s*[\"']?\$\{?GITHUB_ENV\b",
-             r"exportVariable\(\s*[\"'](?:LD_PRELOAD|LD_AUDIT|BASH_ENV|DYLD_INSERT_LIBRARIES)[\"']",
+             r"exportVariable\(\s*[\"'](?:LD_PRELOAD|LD_AUDIT|DYLD_INSERT_LIBRARIES)[\"']",
          ]},
         {"id": "cache_api_direct", "name": "Direct Cache-API Write",
          "desc": "Talks to the Actions cache service by hand with ACTIONS_RUNTIME_TOKEN (cache "
@@ -270,6 +270,9 @@ PATTERNS = {
          "desc": "References ~/.ssh, ~/.aws, ~/.docker/config.json, .git-credentials, git extraheader ...",
          "regexes": [r"\.ssh[/\\\\]id_\w+|\.aws[/\\\\]credentials|\.git-credentials|\.docker[/\\\\]config\.json|"
                      r"\.kube[/\\\\]config|\.pypirc|\.config/gh/hosts\.yml|\bextraheader\b"]},
+        {"id": "bash_env_export", "name": "BASH_ENV Export",
+         "desc": "Points BASH_ENV of later steps at a file (setup actions do this for their own shell profile)",
+         "regexes": [r"\bBASH_ENV=[^\n]{0,200}>>\s*[\"']?\$\{?GITHUB_ENV\b|exportVariable\(\s*[\"']BASH_ENV[\"']"]},
         {"id": "remote_session", "name": "Remote Debug Session",
          "desc": "Opens an interactive remote session to the runner (tmate / upterm / tunnels)",
          "regexes": [r"\btmate\b|\bupterm\b|\bngrok\s+(?:tcp|http)|\bcloudflared\s+tunnel|\bsshx\b"]},
@@ -280,7 +283,7 @@ PATTERNS = {
          "regexes": [r"child_process|\bexecSync\s*\(|\bspawnSync\s*\(|\bsubprocess\.|\bos\.system\s*\("]},
     ],
 }
-CONTEXT_ONCE = {"oidc_request", "runtime_token", "runner_worker_ref", "github_env_write", "credential_read",
+CONTEXT_ONCE = {"bash_env_export", "oidc_request", "runtime_token", "runner_worker_ref", "github_env_write", "credential_read",
                 "remote_session", "network", "child_process"}
 REMOTE_EXEC = [
     r"\b(?:curl|wget)\b[^\n|;]*\|\s*(?:sudo\s+(?:-\w+\s+)*)?(?:(?:/usr)?/bin/)?(?:ba|z|da)?sh\b",
@@ -361,8 +364,9 @@ def _finditer(rx, lits, text, low, before=700, after=900, cap=3000):
         i = low.find(lit)
         while i != -1:
             pos.append(i)
-            if len(pos) > cap:
-                break
+            if len(pos) > cap:  # literal is everywhere: one full scan is cheaper than thousands of windows
+                yield from rx.finditer(text)
+                return
             i = low.find(lit, i + 1)
     end = -1
     for p in sorted(pos):
@@ -401,15 +405,17 @@ CHAT_API_RE = re.compile(r"api\.telegram\.org/bot|discord(?:app)?\.com/api/webho
 HARDCODED_CHAT_RE = re.compile(r"api\.telegram\.org/bot\d{5,}:[\w-]{20,}|discord(?:app)?\.com/api/webhooks/\d{4,}/[\w-]{10,}|"
                                r"hooks\.slack\.com/services/T\w+/B\w+/\w+", re.I)
 PLACEHOLDER_RE = re.compile(r"(?:\b(?:your|my)[-_]|xxxx|<[\w-]+>|\{[\w-]+\}|\b123456\b|example)", re.I)
-JS_ENV_DUMP = re.compile(r"JSON\.stringify\(\s*process\.env\s*[,)]|Object\.(?:entries|keys|values)\(\s*process\.env\s*\)\s*\.\s*(?:map|join|forEach)")
+JS_ENV_DUMP = re.compile(r"JSON\.stringify\(\s*process\.env\s*[,)]|new\s+URLSearchParams\(\s*process\.env\s*\)|"
+                         r"querystring\.stringify\(\s*process\.env\s*\)")
 PY_ENV_DUMP = re.compile(r"json\.dumps\(\s*(?:dict\()?\s*os\.environ\b|\bstr\(\s*os\.environ\s*\)|\bdict\(\s*os\.environ\s*\)")
 DATA_SEND_RE = re.compile(r"\b(?:curl|wget)\b[^\n]*(?:\s-d\b|\s--data|\s-F\b|\s--form|\s-X\s*POST|\s--post-data|\s-T\b|--upload-file)|"
                           r"requests\.(?:post|put)\(|Invoke-(?:WebRequest|RestMethod)[^\n]*-Method\s+Post", re.I)
-CRED_RE = re.compile(PATTERNS["info"][4]["regexes"][0], re.I)
-OIDC_RE = re.compile(PATTERNS["info"][0]["regexes"][0])
-RUNTIME_RE = re.compile(PATTERNS["info"][1]["regexes"][0])
+_INFO_RX = {pg["id"]: pg["regexes"][0] for pg in PATTERNS["info"]}
+CRED_RE = re.compile(_INFO_RX["credential_read"], re.I)
+OIDC_RE = re.compile(_INFO_RX["oidc_request"])
+RUNTIME_RE = re.compile(_INFO_RX["runtime_token"])
 B64_LIT = re.compile(r"(?<![A-Za-z0-9+/=_\\-])([A-Za-z0-9+/]{60,}={0,2})(?![A-Za-z0-9+/=_-])")
-BLOB_RE = re.compile(r"[A-Za-z0-9+/=]{4096,}|(?:\\x[0-9a-fA-F]{2}){1024,}")
+BLOB_RE = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/=]{4096,}|(?<!\\x[0-9a-fA-F]{2})(?:\\x[0-9a-fA-F]{2}){1024,}")
 COMMENT_LINE = {"sh": re.compile(r"^\s*#"), "docker": re.compile(r"^\s*#"), "py": re.compile(r"^\s*#"),
                 "ps": re.compile(r"^\s*(?:#|<#)"), "js": re.compile(r"^\s*(?://|/?\*)")}
 DISPLAY_RE = re.compile(r"^\s*(?:-\s+)?(?:echo|printf|::(?:notice|warning|error|debug)|core\.(?:info|warning|error|notice|debug)|"
@@ -671,6 +677,7 @@ ACTION_PATH_REF = re.compile(r"(?:github\.action_path\s*\}\}|GITHUB_ACTION_PATH\
                              r"[\"']?/([\w./@+-]+)")
 FILE_LIT = re.compile(r"(?<![\w/.-])((?:\.{0,2}/)?[\w@+-][\w./@+-]*\.(?:sh|bash|py|js|cjs|mjs|ts|ps1|rb|pl))\b")
 JS_REL = re.compile(r"""(?:require\s*\(\s*|\bfrom\s+|\bimport\s*\(\s*|\bimport\s+)["'](\.{1,2}/[^"'\n]+)["']""")
+PY_MODULE_RUN = re.compile(r"\bpython[\d.]*\s+(?:-\w+\s+)*-m\s+([\w.]+)")
 PY_IMPORT = re.compile(r"^\s*(?:from\s+(\.*[\w.]*)\s+import\b|import\s+([\w.]+(?:\s*,\s*[\w.]+)*))", re.M)
 
 
@@ -690,6 +697,16 @@ class _Files:
                 p = _join(d, rel + e)
                 if p in self.files:
                     return p
+        return None
+
+    def container_path(self, adir, tok):
+        """A path inside the image (/app/dist/index.js) -> the repo file it was COPY'd from:
+        the longest unique path suffix that exists under adir."""
+        parts = [x for x in tok.strip("\"'").split("/") if x and x != "."]
+        for i in range(len(parts)):
+            p = self.suffix(adir, "/".join(parts[i:]))
+            if p:
+                return p
         return None
 
     def suffix(self, adir, rel):
@@ -738,7 +755,12 @@ def _refs(fs, path, text, lang, adir):
         if p:
             out.add(p)
     for m in FILE_LIT.finditer(text):
-        p = fs.resolve([fdir, adir], m.group(1)) or fs.suffix(adir, m.group(1))
+        p = fs.resolve([fdir, adir], m.group(1)) or fs.container_path(adir, m.group(1))
+        if p and p != path:
+            out.add(p)
+    for m in PY_MODULE_RUN.finditer(text):  # python -m pkg.module (PYTHONPATH from step env)
+        mod = m.group(1).replace(".", "/")
+        p = fs.container_path(adir, mod + ".py") or fs.container_path(adir, mod + "/__main__.py")
         if p and p != path:
             out.add(p)
     return out
@@ -757,8 +779,8 @@ def _dockerfile_refs(fs, path, text, adir):
             tok = fm.group(0)
             if "/" not in tok and "." not in tok:
                 continue
-            p = fs.suffix(adir, posixpath.basename(tok)) if tok.startswith("/") else (
-                fs.resolve([posixpath.dirname(path), adir], tok) or fs.suffix(adir, posixpath.basename(tok)))
+            p = fs.container_path(adir, tok) if tok.startswith("/") else (
+                fs.resolve([posixpath.dirname(path), adir], tok) or fs.container_path(adir, tok))
             if p and p != path:
                 out.append((p, phase))
     return out
@@ -840,10 +862,9 @@ def plan_action(fs, adir, yml_path, label):
     units = []
 
     def reach(p, phase):
-        if p and p in fs.files and PHASE_RANK[phase] > PHASE_RANK.get(reached.get(p, "unreached"), -1) - (0 if p in reached else 1):
-            if p not in reached or PHASE_RANK[phase] > PHASE_RANK[reached[p]]:
-                reached[p] = phase
-                return True
+        if p and p in fs.files and (p not in reached or PHASE_RANK[phase] > PHASE_RANK[reached[p]]):
+            reached[p] = phase
+            return True
         return False
 
     queue = []
@@ -873,8 +894,10 @@ def plan_action(fs, adir, yml_path, label):
                                   "line0": max(0, getattr(s, "line", 1) - 1), "where": "steps[%d].with.script" % i})
             if st.get("run"):
                 r = st["run"]
+                env = st.get("env") if isinstance(st.get("env"), dict) else {}
                 units.append({"path": yml_path, "text": str(r), "lang": _shell_lang(st.get("shell")), "phase": "main",
-                              "line0": max(0, getattr(r, "line", 1) - 1), "where": "steps[%d].run" % i})
+                              "line0": max(0, getattr(r, "line", 1) - 1), "where": "steps[%d].run" % i,
+                              "env": "\n".join(str(v) for v in env.values())})
     elif using == "docker":
         image = str(runs.get("image") or "")
         meta["entrypoints"]["image"] = image
@@ -893,7 +916,7 @@ def plan_action(fs, adir, yml_path, label):
             if v:
                 meta["entrypoints"][key] = str(v)
                 for tok in re.findall(r"[\w./@+-]+", str(v)):
-                    p = fs.resolve([adir], tok) or fs.suffix(adir, posixpath.basename(tok))
+                    p = fs.resolve([adir], tok) or fs.container_path(adir, tok)
                     if p and reach(p, phase):
                         queue.append(p)
                 if phase != "main":
@@ -903,9 +926,9 @@ def plan_action(fs, adir, yml_path, label):
     else:
         meta["info"].append(_item("INFO", "unknown_runs", "Unknown runs.using",
                                   "Could not determine how this action runs", yml_path, 0, using, using))
-    # composite run text may name scripts
+    # composite run text (and the step env it runs with) may name scripts
     for u in list(units):
-        for p in _refs(fs, u["path"] + "#", u["text"], u["lang"], adir):
+        for p in _refs(fs, u["path"] + "#", u["text"] + "\n" + u.get("env", ""), u["lang"], adir):
             if reach(p, u["phase"]):
                 queue.append(p)
     # transitive closure
@@ -945,7 +968,19 @@ def plan_action(fs, adir, yml_path, label):
 # Scanning one unit of code
 # ---------------------------------------------------------------------------
 def _strip_blobs(text):
-    return BLOB_RE.sub(lambda m: " " * len(m.group(0)), text) if len(text) > 4096 else text
+    """Blank >=4 KB base64 / hex-escape runs (embedded wasm, fonts) in place, keeping offsets.
+    Such a run can only sit on a line of 4 KB or more, so only those lines are searched."""
+    if len(text) <= 4096:
+        return text
+    out, pos, changed = [], 0, False
+    for line in text.split("\n"):
+        if len(line) >= 4096:
+            new = BLOB_RE.sub(lambda m: " " * len(m.group(0)), line)
+            changed |= new is not line and new != line
+            out.append(new)
+        else:
+            out.append(line)
+    return "\n".join(out) if changed else text
 
 
 def _decode_b64(s):
@@ -991,6 +1026,18 @@ def scan_unit(unit, ident=frozenset(), depth=0):
         s = pos - starts[n - 1]
         return n, ln, ln[max(0, s - 60):s + 140]
 
+    present = {}
+
+    def possible(lits):
+        if lits is None:
+            return True
+        for l in lits:
+            if l not in present:
+                present[l] = l in low
+            if present[l]:
+                return True
+        return False
+
     for sev, pg, rx, lits in _COMPILED:
         pid = pg["id"]
         langs = pg.get("langs")
@@ -998,7 +1045,7 @@ def scan_unit(unit, ident=frozenset(), depth=0):
             continue
         if pid in CONTEXT_ONCE and pid in seen:
             continue
-        if lits is not None and not any(l in low for l in lits):
+        if not possible(lits):
             continue
         for m in _finditer(rx, lits, text, low):
             n, ln, c = ctx(m.start())
@@ -1013,7 +1060,7 @@ def scan_unit(unit, ident=frozenset(), depth=0):
                 break
     # remote script execution: classify the host
     for rx, lits in _REMOTE_EXEC:
-        if lits is not None and not any(l in low for l in lits):
+        if not possible(lits):
             continue
         for m in _finditer(rx, lits, text, low):
             n, ln, c = ctx(m.start())
@@ -1021,6 +1068,8 @@ def scan_unit(unit, ident=frozenset(), depth=0):
                 continue
             seen.add(("rx", n))
             seg = ln[max(0, m.start() - starts[n - 1] - 300):m.end() - starts[n - 1] + 200]
+            if not re.search(r"https?:|\$|[a-z0-9-]+\.[a-z]{2,}/", m.group(0), re.I):
+                continue  # `curl --version | perl ...` fetches nothing
             urls = URL_RE.findall(m.group(0)) or URL_RE.findall(seg) or re.findall(r"(?<![\w/.-])((?:[a-z0-9-]+\.)+[a-z]{2,}/[^\s\"'`|;)]*)", m.group(0), re.I)
             if any(SKETCHY_HOST.search(u) for u in urls) or (not urls and SKETCHY_HOST.search(m.group(0))):
                 it = _item("CRITICAL", "download_execute", "Download & Execute (untrusted host)",
@@ -1053,6 +1102,9 @@ def scan_unit(unit, ident=frozenset(), depth=0):
         ln = f["_line"]
         if cm and f["id"] in COMMENT_DEMOTE and cm.match(ln):
             demote(f, "comment")
+            continue
+        if lang == "js" and f["id"] in COMMENT_DEMOTE and re.search(r"//[^\n\"'`]{0,160}$", text[max(0, f["_pos"] - 160):f["_pos"]]):
+            demote(f, "comment")  # a // comment in the middle of a minified line
             continue
         if lang in ("sh", "ps", "docker") and f["id"] in SHELL_ONLY | {"exfil_host", "raw_ip_url"} and DISPLAY_RE.match(ln) \
                 and f["id"] not in ("env_hijack", "fetched_env_write"):

@@ -677,6 +677,7 @@ ACTION_PATH_REF = re.compile(r"(?:github\.action_path\s*\}\}|GITHUB_ACTION_PATH\
                              r"[\"']?/([\w./@+-]+)")
 FILE_LIT = re.compile(r"(?<![\w/.-])((?:\.{0,2}/)?[\w@+-][\w./@+-]*\.(?:sh|bash|py|js|cjs|mjs|ts|ps1|rb|pl))\b")
 JS_REL = re.compile(r"""(?:require\s*\(\s*|\bfrom\s+|\bimport\s*\(\s*|\bimport\s+)["'](\.{1,2}/[^"'\n]+)["']""")
+JS_DIRNAME = re.compile(r"""__dirname\s*(?:\+\s*|,\s*)["'`](/?[\w./-]+\.(?:sh|bash|py|js|cjs|mjs|ps1))["'`]""")
 PY_MODULE_RUN = re.compile(r"\bpython[\d.]*\s+(?:-\w+\s+)*-m\s+([\w.]+)")
 PY_IMPORT = re.compile(r"^\s*(?:from\s+(\.*[\w.]*)\s+import\b|import\s+([\w.]+(?:\s*,\s*[\w.]+)*))", re.M)
 
@@ -728,6 +729,10 @@ def _refs(fs, path, text, lang, adir):
     if lang == "js":
         for m in JS_REL.finditer(text[:3000000]):
             p = fs.resolve([fdir], m.group(1), ("", ".js", ".cjs", ".mjs", ".ts", "/index.js", "/index.ts"))
+            if p:
+                out.add(p)
+        for m in JS_DIRNAME.finditer(text[:3000000]):
+            p = fs.resolve([fdir], m.group(1).lstrip("/"))
             if p:
                 out.add(p)
         if len(text) < 300000:
@@ -947,6 +952,11 @@ def plan_action(fs, adir, yml_path, label):
         for q in _refs(fs, p, t, lg, adir):
             if reach(q, reached[p]):
                 queue.append(q)
+    entry_dirs = [str(v) for v in meta["entrypoints"].values()]
+    for p in list(reached):
+        rel = p[len(adir) + 1:] if adir else p
+        if NONRUN_DIR.search(rel) and not any(NONRUN_DIR.search(e) for e in entry_dirs):
+            reached[p] = "unreached"
     for p, ph in sorted(reached.items()):
         units.append({"path": p, "text": fs.files[p], "lang": _lang(p, fs.files[p]), "phase": ph, "line0": 0, "where": ""})
     # everything else under the action dir: scanned for context only
@@ -1000,12 +1010,18 @@ def _decode_b64(s):
     return t
 
 
-def _in_quotes(line, s, e):
-    """True if [s, e) lies inside one quoted string literal on this line (and not in a $(...))."""
+def _in_quotes(line, s, e, shell=True):
+    """True if [s, e) lies inside one quoted string literal on this line. In shell, a $(...) or
+    backtick substitution inside the quotes still executes, so it does not count."""
     for m in re.finditer(r'"(?:[^"\\]|\\.)*"|\'[^\']*\'', line):
         if m.start() < s and e <= m.end():
-            return "$(" not in line[m.start():s] and "`" not in line[m.start():s]
+            return not shell or ("$(" not in line[m.start():s] and "`" not in line[m.start():s])
     return False
+
+
+def _in_docstring(text, pos):
+    """True if pos sits inside a triple-quoted Python string."""
+    return (text.count('"""', 0, pos) % 2 == 1) or (text.count("'''", 0, pos) % 2 == 1)
 
 
 def scan_unit(unit, ident=frozenset(), depth=0):
@@ -1112,6 +1128,11 @@ def scan_unit(unit, ident=frozenset(), depth=0):
             if _in_quotes(ln, f["_pos"] - ls, f["_end"] - ls):
                 demote(f, "printed, not executed")
                 continue
+        if lang in ("js", "py") and f["id"] == "tls_disabled" and not re.search(r"environ|process\.env|putenv", ln):
+            ls = starts[lineof(f["_pos"]) - 1]
+            if _in_quotes(ln, f["_pos"] - ls, f["_end"] - ls, shell=False):
+                demote(f, "string only: description, not an assignment")
+                continue
         if lang in ("js", "py") and f["id"] in SHELL_ONLY - {"cryptominer"} and f["id"] not in ("env_exfil",) or \
                 (lang in ("js", "py") and f["id"] == "env_exfil" and not f["matched"].startswith(("requests", "httpx"))):
             if f["id"] in ("base64_exec",) and re.match(r"(?:eval|new\s+Function|Function|exec)", f["matched"], re.I):
@@ -1120,9 +1141,14 @@ def scan_unit(unit, ident=frozenset(), depth=0):
                 continue
             if f["id"] == "env_hijack" and f["matched"].startswith("exportVariable"):
                 continue
-            if not near(EXEC_SINK_RE, f["_pos"], 400):
+            ls = starts[lineof(f["_pos"]) - 1]
+            if not near(EXEC_SINK_RE, f["_pos"], 400) or (
+                    _in_quotes(ln, f["_pos"] - ls, f["_end"] - ls, shell=False) and not EXEC_SINK_RE.search(ln)):
                 demote(f, "string only: not passed to exec")
                 continue
+        if lang == "py" and f["id"] in SHELL_ONLY and _in_docstring(text, f["_pos"]):
+            demote(f, "docstring")
+            continue
         if f["id"] == "raw_ip_url" and not (CRED_RE.search(text) or OIDC_RE.search(text) or
                                              re.search(r"\$\((?:env|printenv)\)|os\.environ\b|process\.env\b(?!\.)", text)):
             demote(f, "no secret/env access in this file")
@@ -1169,7 +1195,7 @@ def scan_unit(unit, ident=frozenset(), depth=0):
                               (cred, "credential_exfil", "Credential Exfiltration")):
         if not tok_m:
             continue
-        span = NEAR if lang == "js" else len(text)
+        span = NEAR
         dest = None
         for rx in (EXFIL_RE, RAWIP_RE):
             for dm in rx.finditer(text, max(0, tok_m.start() - span), tok_m.start() + span):
@@ -1185,7 +1211,7 @@ def scan_unit(unit, ident=frozenset(), depth=0):
             n, ln, c = ctx(dest.start())
             extra.append(_item("CRITICAL", tid, tname,
                                "Reads %s and names a collector / raw-IP destination in the same %s" % (
-                                   tname.split(" Exfil")[0].lower(), "region" if lang == "js" else "file"),
+                                   tname.split(" Exfil")[0].lower(), "region"),
                                path, line0 + n, dest.group(0), c))
         elif tid == "oidc_exfil" and lang in ("sh", "py", "ps"):
             # OIDC token sent with a hand-written request to a hard-coded host that is neither a

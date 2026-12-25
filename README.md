@@ -18,6 +18,17 @@ python3 gha_audit.py ./my-action                           # a local action / re
 **Nothing is executed.** Remote actions are streamed from `codeload.github.com` into memory
 (no API token needed) and read as text. Exit code `2` if anything is HIGH/CRITICAL.
 
+## Use it from your coding agent
+
+```
+/plugin install gha-audit --marketplace eltociear/supply-chain-audit     # Claude Code
+npx skills add eltociear/gha-audit                                       # Codex, Cursor and others
+```
+
+Then ask, for example, *"Is this GitHub Action safe to use?"* The agent runs the scanner, reads the flagged code and explains
+what it found. For all 24 ecosystems at once, install
+[supply-chain-audit](https://github.com/eltociear/supply-chain-audit) instead.
+
 ## Where this sits next to zizmor and actionlint
 
 [zizmor](https://github.com/woodruffw/zizmor) and [actionlint](https://github.com/rhysd/actionlint)

@@ -50,12 +50,97 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+_PAD = re.compile(r"(?<=\S)[ \t]{5,}")
+_INDENT = re.compile(r"(?m)^[ \t]{201,}")
+
+
+def _unpad(text):
+    """Shorten long blank runs: padding must not carry a call past the reach of a rule."""
+    return _PAD.sub(" " * 4, _INDENT.sub(lambda m: m.group(0)[:200], text))
+
+
+def _text(data):
+    """Bytes of a source file as text. A BOM left in place hides a file from the JSON and Python
+    parsers, PowerShell and .NET also run UTF-16, and a bare CR ends a line for most languages."""
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        s = data.decode("utf-16", "replace")
+    else:
+        s = data.decode("utf-8-sig", "replace")
+    return _unpad(s.replace("\r\n", "\n").replace("\r", "\n"))
+
+
+def _binary(data):
+    """A NUL byte near the start, unless a UTF-16 BOM explains it."""
+    return b"\x00" in data[:4096] and data[:2] not in (b"\xff\xfe", b"\xfe\xff")
+
+
+_BLANKS = re.compile(r"\s*")
+_OPENS_BLOCK = re.compile(r"(?:^|[;{}(,]|\s)/\*[^\"'`]*$")
+
+
+def _comment_flags(lines, slash=True, hashes=False):
+    """For each line, True if nothing on it can run. `/* x */ run()` and `*/ run()` are code, and a
+    line that starts with `*` is a comment only inside an open block."""
+    flags, inside = [], False
+    for line in lines:
+        i, dead, blank = 0, False, False
+        while slash:
+            i = _BLANKS.match(line, i).end()
+            if line.startswith("<!--", i) and not inside:
+                z = line.find("-->", i + 4)
+                if z < 0:
+                    dead = True
+                    break
+                i = z + 3
+            elif inside or line.startswith("/*", i):
+                z = line.find("*/", i if inside else i + 2)
+                if z < 0:
+                    dead = not inside or line.startswith("*", i)
+                    inside = True
+                    break
+                inside, i = False, z + 2
+            else:
+                break
+        i = _BLANKS.match(line, i).end()
+        blank = i == len(line)
+        if not dead:
+            dead = blank or (slash and not inside and line.startswith("//", i)) or \
+                (hashes and line.startswith("#", i) and not line.startswith("#!", i))
+            if slash and not dead and not inside and _OPENS_BLOCK.search(line, line.rfind("/*") - 1 if "/*" in line[1:] else len(line)):
+                inside = True
+        flags.append(dead)
+    return flags
+
+
+_TOKEN = re.compile(r"\\.|\[\^?\]?(?:\\.|[^\]\\])*\]|[\s\S]")
+
+
+def _rx(pattern, flags=0):
+    """re.compile for detection rules, with every open-ended repeat capped. A crafted file of
+    thousands of half-matches ("curl curl curl ...") otherwise costs quadratic time or worse and
+    stalls the scan. Do not use it where a match may be any length, such as comments and strings."""
+    out, opened, atom = [], [], ""
+    for tok in _TOKEN.findall(pattern):
+        if tok in ("*", "+") and atom:
+            most = 300 if atom != "\\s" else 200 if out[-2:-1] == ["^"] else 40    # see _unpad
+            if atom == ")" and any(t[0] == "{" for t in out[start:]):   # a repeat inside a repeat
+                most = 12
+            tok = "{%d,%d}" % (tok == "+", most)
+        elif tok == "(":
+            opened.append(len(out))
+        elif tok == ")":
+            start = opened.pop()
+        atom = tok
+        out.append(tok)
+    return re.compile("".join(out), flags)
+
+
 try:  # Python 3.11+
     from re import _parser as _sre_parse
 except ImportError:  # 3.9 / 3.10
     import sre_parse as _sre_parse
 
-__version__ = "0.2.2"
+__version__ = "0.2.3"
 
 CODELOAD = os.environ.get("GHA_AUDIT_CODELOAD", "https://codeload.github.com").rstrip("/")
 MAX_FILE = 25000000      # bytes; ncc bundles are routinely 2-10 MB
@@ -379,7 +464,7 @@ def _finditer(rx, lits, text, low, before=700, after=900, cap=3000):
 
 
 def _compile(rx):
-    return re.compile(rx, re.IGNORECASE | re.MULTILINE), _prefilter(rx)
+    return _rx(rx, re.IGNORECASE | re.MULTILINE), _prefilter(rx)
 
 
 _COMPILED = [(sev, pg, ) + _compile(rx) for sev, groups in PATTERNS.items() for pg in groups for rx in pg["regexes"]]
@@ -407,17 +492,17 @@ HARDCODED_CHAT_RE = re.compile(r"api\.telegram\.org/bot\d{5,}:[\w-]{20,}|discord
 PLACEHOLDER_RE = re.compile(r"(?:\b(?:your|my)[-_]|xxxx|<[\w-]+>|\{[\w-]+\}|\b123456\b|example)", re.I)
 JS_ENV_DUMP = re.compile(r"JSON\.stringify\(\s*process\.env\s*[,)]|new\s+URLSearchParams\(\s*process\.env\s*\)|"
                          r"querystring\.stringify\(\s*process\.env\s*\)")
-PY_ENV_DUMP = re.compile(r"json\.dumps\(\s*(?:dict\()?\s*os\.environ\b|\bstr\(\s*os\.environ\s*\)|\bdict\(\s*os\.environ\s*\)")
-DATA_SEND_RE = re.compile(r"\b(?:curl|wget)\b[^\n]*(?:\s-d\b|\s--data|\s-F\b|\s--form|\s-X\s*POST|\s--post-data|\s-T\b|--upload-file)|"
+PY_ENV_DUMP = _rx(r"json\.dumps\(\s*(?:dict\()?\s*os\.environ\b|\bstr\(\s*os\.environ\s*\)|\bdict\(\s*os\.environ\s*\)")
+DATA_SEND_RE = _rx(r"\b(?:curl|wget)\b[^\n]*(?:\s-d\b|\s--data|\s-F\b|\s--form|\s-X\s*POST|\s--post-data|\s-T\b|--upload-file)|"
                           r"requests\.(?:post|put)\(|Invoke-(?:WebRequest|RestMethod)[^\n]*-Method\s+Post", re.I)
 PUBKEY_WRAP_RE = re.compile(r"\bopenssl\s+(?:pkeyutl|rsautl)\b[^\n]*-encrypt\b[^\n]*-pubin\b|\bopenssl\s+(?:pkeyutl|rsautl)\b[^\n]*-pubin\b[^\n]*-encrypt\b|"
                             r"\bPKCS1_OAEP\.new\s*\(|\.encrypt\s*\([^\n]{0,80}padding\.OAEP\b")
 PUBKEY_PEM_RE = re.compile(r"-----BEGIN (?:RSA )?PUBLIC KEY-----")
-UPLOAD_FILE_RE = re.compile(r"\b(?:curl|wget)\b[^\n]*(?:--data-binary\s+[\"']?@|\s-T\s|--upload-file\b|\s-F\s+[\"']?\w+=@|--post-file\b)|"
+UPLOAD_FILE_RE = _rx(r"\b(?:curl|wget)\b[^\n]*(?:--data-binary\s+[\"']?@|\s-T\s|--upload-file\b|\s-F\s+[\"']?\w+=@|--post-file\b)|"
                             r"requests\.(?:post|put)\([^\n]*(?:files\s*=|data\s*=\s*open\()", re.I)
-STASH_REPO_RE = re.compile(r"\bcurl\b[^\n]*-X\s*POST[^\n]*/user/repos\b|/user/repos\b[^\n]*-X\s*POST|"
+STASH_REPO_RE = _rx(r"\bcurl\b[^\n]*-X\s*POST[^\n]*/user/repos\b|/user/repos\b[^\n]*-X\s*POST|"
                            r"\$\{?_?\w*API\w*\}?/user/repos\b")
-RELEASE_ASSET_RE = re.compile(r"uploads\.github\.com/repos/[^\s\"']+/releases/[^\s\"']+/assets\b")
+RELEASE_ASSET_RE = _rx(r"uploads\.github\.com/repos/[^\s\"']+/releases/[^\s\"']+/assets\b")
 _INFO_RX = {pg["id"]: pg["regexes"][0] for pg in PATTERNS["info"]}
 CRED_RE = re.compile(_INFO_RX["credential_read"], re.I)
 OIDC_RE = re.compile(_INFO_RX["oidc_request"])
@@ -425,7 +510,7 @@ RUNTIME_RE = re.compile(_INFO_RX["runtime_token"])
 B64_LIT = re.compile(r"(?<![A-Za-z0-9+/=_\\-])([A-Za-z0-9+/]{60,}={0,2})(?![A-Za-z0-9+/=_-])")
 BLOB_RE = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/=]{4096,}|(?<!\\x[0-9a-fA-F]{2})(?:\\x[0-9a-fA-F]{2}){1024,}")
 COMMENT_LINE = {"sh": re.compile(r"^\s*#"), "docker": re.compile(r"^\s*#"), "py": re.compile(r"^\s*#"),
-                "ps": re.compile(r"^\s*(?:#|<#)"), "js": re.compile(r"^\s*(?://|/?\*)")}
+                "ps": re.compile(r"^\s*(?:#|<#(?!.*#>\s*\S))")}
 DISPLAY_RE = re.compile(r"^\s*(?:-\s+)?(?:echo|printf|::(?:notice|warning|error|debug)|core\.(?:info|warning|error|notice|debug)|"
                         r"console\.(?:log|warn|error)|Write-(?:Host|Output)|print\(|log\w*\()", re.I)
 COMMENT_DEMOTE = {"download_execute", "remote_script_exec", "env_exfil", "reverse_shell", "destructive", "cryptominer",
@@ -460,7 +545,7 @@ def _ys(s, line):
     return v
 
 
-KEY_RE = re.compile(r"""^((?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^\s"'#\[\]{},:][^#]*?|[\w.$/-]+))\s*:(?=\s|$)""")
+KEY_RE = re.compile(r"""^((?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^\s"'#\[\]{},:][^#]*?|[\w.$/-]+))(?:(?<=\S)\s+)?:(?=\s|$)""")
 
 
 def _unq(s):
@@ -686,8 +771,8 @@ ACTION_PATH_REF = re.compile(r"(?:github\.action_path\s*\}\}|GITHUB_ACTION_PATH\
 FILE_LIT = re.compile(r"(?<![\w/.-])((?:\.{0,2}/)?[\w@+-][\w./@+-]*\.(?:sh|bash|py|js|cjs|mjs|ts|ps1|rb|pl))\b")
 JS_REL = re.compile(r"""(?:require\s*\(\s*|\bfrom\s+|\bimport\s*\(\s*|\bimport\s+)["'](\.{1,2}/[^"'\n]+)["']""")
 JS_DIRNAME = re.compile(r"""__dirname\s*(?:\+\s*|,\s*)["'`](/?[\w./-]+\.(?:sh|bash|py|js|cjs|mjs|ps1))["'`]""")
-PY_MODULE_RUN = re.compile(r"\bpython[\d.]*\s+(?:-\w+\s+)*-m\s+([\w.]+)")
-PY_IMPORT = re.compile(r"^\s*(?:from\s+(\.*[\w.]*)\s+import\b|import\s+([\w.]+(?:\s*,\s*[\w.]+)*))", re.M)
+PY_MODULE_RUN = _rx(r"\bpython[\d.]*\s+(?:-\w+\s+)*-m\s+([\w.]+)")
+PY_IMPORT = _rx(r"^\s*(?:from\s+(\.*[\w.]*)\s+import\b|import\s+([\w.]+(?:\s*,\s*[\w.]+)*))", re.M)
 
 
 class _Files:
@@ -1120,11 +1205,12 @@ def scan_unit(unit, ident=frozenset(), depth=0):
     is_bundle = lang == "js" and len(text) > 200000
     # ---- demotions by position -------------------------------------------------------
     cm = COMMENT_LINE.get(lang)
+    comment = _comment_flags(text.split("\n")) if lang == "js" and local else []
     for f in local:
         if f["severity"] == "INFO":
             continue
         ln = f["_line"]
-        if cm and f["id"] in COMMENT_DEMOTE and cm.match(ln):
+        if f["id"] in COMMENT_DEMOTE and (comment[lineof(f["_pos"]) - 1] if comment else cm and cm.match(ln)):
             demote(f, "comment")
             continue
         if lang == "js" and f["id"] in COMMENT_DEMOTE and re.search(r"//[^\n\"'`]{0,160}$", text[max(0, f["_pos"] - 160):f["_pos"]]):
@@ -1299,7 +1385,7 @@ def scan_unit(unit, ident=frozenset(), depth=0):
                 continue
             n_dec += 1
             n, ln, c = ctx(m.start())
-            sub = {"path": path, "text": dec, "lang": "py" if re.search(r"^\s*(?:import|def|from)\s", dec, re.M) and lang == "py"
+            sub = {"path": path, "text": dec, "lang": "py" if re.search(r"^[ \t]*(?:import|def|from)\s", dec, re.M) and lang == "py"
                    else ("js" if lang == "js" and re.search(r"\b(?:require|const|function)\b", dec) else "sh"),
                    "phase": unit["phase"], "line0": 0}
             subf = scan_unit(sub, ident, depth + 1)
@@ -1388,6 +1474,7 @@ def scan_tree(files, label="", subpath=None):
 
 def scan(content, label="<text>", lang="sh"):
     """Scan a bare snippet as if an action's main step ran it."""
+    content = _unpad(content)
     fs = []
     info = []
     for f in scan_unit({"path": label, "text": content, "lang": lang, "phase": "main", "line0": 0}):
@@ -1426,10 +1513,10 @@ def files_from_tar(fileobj, mode="r|gz"):
             if f is None:
                 continue
             data = f.read()
-            if b"\x00" in data[:8000]:
+            if _binary(data):
                 continue
             total += len(data)
-            out[rel] = data.decode("utf-8", "replace")
+            out[rel] = _text(data)
     return out
 
 
@@ -1448,10 +1535,10 @@ def files_from_dir(root):
                     data = fh.read()
             except OSError:
                 continue
-            if b"\x00" in data[:8000]:
+            if _binary(data):
                 continue
             total += len(data)
-            out[rel] = data.decode("utf-8", "replace")
+            out[rel] = _text(data)
     return out
 
 
@@ -1533,7 +1620,7 @@ def workflow_uses(text):
 
 
 def audit_workflow(path, fetch=True):
-    text = open(path, encoding="utf-8", errors="replace").read()
+    text = _text(open(path, "rb").read())
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(path))))
     results, pins, done = [], [], set()
     for u, line in workflow_uses(text):
@@ -1608,7 +1695,7 @@ def main(argv=None):
                 elif "/.github/workflows/" in "/" + a.replace(os.sep, "/"):
                     thunks.append((a, (lambda p=a: audit_workflow(p, fetch))))
                 else:
-                    thunks.append((a, (lambda p=a: [scan(open(p, encoding="utf-8", errors="replace").read(), p,
+                    thunks.append((a, (lambda p=a: [scan(_text(open(p, "rb").read()), p,
                                                          _lang(p))])))
             else:
                 thunks.append((a, (lambda s=a: audit_remote(s))))
